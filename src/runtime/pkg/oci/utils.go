@@ -27,8 +27,8 @@ import (
 	"syscall"
 
 	"github.com/BurntSushi/toml"
-	ctrAnnotations "github.com/kata-containers/kata-containers/src/runtime/pkg/cri/annotations"
 	crioAnnotations "github.com/cri-o/cri-o/pkg/annotations"
+	ctrAnnotations "github.com/kata-containers/kata-containers/src/runtime/pkg/cri/annotations"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/sirupsen/logrus"
 	"k8s.io/apimachinery/pkg/api/resource"
