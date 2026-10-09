@@ -1,0 +1,102 @@
+[
+  {
+    "op": "replace",
+    "path": "/pause_container/Annotations/io.katacontainers.pkg.oci.bundle_path",
+    "value": "/run/containers/storage/overlay-containers/$(bundle-id)/userdata"
+  },
+  {
+    "op": "replace",
+    "path": "/other_container/Annotations/io.katacontainers.pkg.oci.bundle_path",
+    "value": "/run/containers/storage/overlay-containers/$(bundle-id)/userdata"
+  },
+  {
+    "op": "add",
+    "path": "/pause_container/Mounts/-",
+    "value": {
+      "destination": "/etc/hostname",
+      "type_": "bind",
+      "source": "",
+      "options": [
+        "rbind",
+        "ro",
+        "nosuid",
+        "nodev",
+        "noexec"
+      ]
+    }
+  },
+  {
+    "op": "add",
+    "path": "/pause_container/Mounts/-",
+    "value": {
+      "destination": "/run/.containerenv",
+      "type_": "bind",
+      "source": "",
+      "options": [
+        "ro",
+        "bind"
+      ]
+    }
+  },
+  {
+    "op": "add",
+    "path": "/other_container/Mounts/-",
+    "value": {
+      "destination": "/run/.containerenv",
+      "type_": "bind",
+      "source": "",
+      "options": [
+        "ro",
+        "bind"
+      ]
+    }
+  },
+  {
+    "op": "replace",
+    "path": "/other_container/Mounts/2/options",
+    "value": [
+      "rbind"
+    ]
+  },
+  {
+    "op": "replace",
+    "path": "/other_container/Mounts/3/options",
+    "value": [
+      "rbind",
+      "nodev",
+      "nosuid",
+      "noexec"
+    ]
+  },
+  {
+    "op": "add",
+    "path": "/mount_destinations/-",
+    "value": "/run/.containerenv"
+  },
+  {
+    "op": "replace",
+    "path": "/common/default_caps",
+    "value": [
+      "CAP_CHOWN",
+      "CAP_DAC_OVERRIDE",
+      "CAP_FSETID",
+      "CAP_FOWNER",
+      "CAP_SETGID",
+      "CAP_SETUID",
+      "CAP_SETPCAP",
+      "CAP_NET_BIND_SERVICE",
+      "CAP_KILL",
+      "CAP_SYS_CHROOT"
+    ]
+  },
+  {
+    "op": "replace",
+    "path": "/pause_container/Linux/MaskedPaths",
+    "value": []
+  },
+  {
+    "op": "replace",
+    "path": "/pause_container/Linux/ReadonlyPaths",
+    "value": []
+  }
+]
