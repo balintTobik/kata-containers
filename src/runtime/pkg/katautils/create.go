@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	crioAnnotations "github.com/cri-o/cri-o/pkg/annotations"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/katautils/katatrace"
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/oci"
 	vc "github.com/kata-containers/kata-containers/src/runtime/virtcontainers"
@@ -175,11 +176,19 @@ func CreateSandbox(ctx context.Context, vci vc.VC, ociSpec specs.Spec, runtimeCo
 		}
 	}()
 
+	// A nerdctl network namespace to let nerdctl know which namespace to use
+	// when calling the selected CNI plugin. CRI-O does not use nerdctl, so skip
+	// this annotation there to avoid injecting an unexpected key that the
+	// generated policy does not cover.
+	_, isCRIO := ociSpec.Annotations[crioAnnotations.ContainerType]
+
 	if ociSpec.Annotations == nil {
 		ociSpec.Annotations = make(map[string]string)
 	}
-	ociSpec.Annotations["nerdctl/network-namespace"] = sandboxConfig.NetworkConfig.NetworkID
-	sandboxConfig.Annotations["nerdctl/network-namespace"] = ociSpec.Annotations["nerdctl/network-namespace"]
+	if !isCRIO {
+		ociSpec.Annotations["nerdctl/network-namespace"] = sandboxConfig.NetworkConfig.NetworkID
+		sandboxConfig.Annotations["nerdctl/network-namespace"] = ociSpec.Annotations["nerdctl/network-namespace"]
+	}
 
 	// The value of this annotation is sent to the sandbox using SetPolicy.
 	delete(ociSpec.Annotations, vcAnnotations.Policy)
