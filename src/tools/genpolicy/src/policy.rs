@@ -706,7 +706,7 @@ impl AgentPolicy {
         let needs_privileged_mounts = is_privileged
             || (is_pause_container && resource.get_containers().iter().any(|c| c.is_privileged()));
 
-        let process = self.get_container_process(
+        let mut process = self.get_container_process(
             resource,
             yaml_container,
             is_pause_container,
@@ -714,6 +714,24 @@ impl AgentPolicy {
             c_settings,
             is_privileged,
         );
+
+        let is_crio = c_settings
+            .Annotations
+            .get("io.katacontainers.pkg.oci.bundle_path")
+            .is_some_and(|p| p.contains("containers/storage"));
+
+        // CRI-O runs sandbox containers as root with NoNewPrivileges=false,
+        // regardless of image config or securityContext.
+        if is_pause_container && is_crio {
+            process.User.UID = 0;
+            process.User.GID = 0;
+            process.User.AdditionalGids.clear();
+            process.NoNewPrivileges = false;
+            debug!(
+                "get_container_policy: CRI-O pause container override: User = {:?}, NoNewPrivileges = {}",
+                process.User, process.NoNewPrivileges
+            );
+        }
 
         let mut mounts = containerd::get_mounts(is_pause_container, needs_privileged_mounts);
         mount_and_storage::get_policy_mounts(
@@ -741,6 +759,12 @@ impl AgentPolicy {
             linux
                 .ReadonlyPaths
                 .clone_from(&c_settings.Linux.ReadonlyPaths);
+        }
+
+        // CRI-O doesn't set MaskedPaths or ReadonlyPaths for sandbox containers.
+        if is_pause_container && is_crio {
+            linux.MaskedPaths.clear();
+            linux.ReadonlyPaths.clear();
         }
 
         let sandbox_pidns = if is_pause_container {
@@ -1360,7 +1384,12 @@ fn get_container_annotations(
             .or_insert(yaml_container.name.clone());
     }
 
-    if is_pause_container {
+    let is_crio = c_settings
+        .Annotations
+        .get("io.katacontainers.pkg.oci.bundle_path")
+        .is_some_and(|p| p.contains("containers/storage"));
+
+    if is_pause_container && !is_crio {
         let mut network_namespace = "^/var/run/netns/cni".to_string();
         if use_host_network {
             network_namespace += "test";
@@ -1369,6 +1398,14 @@ fn get_container_annotations(
         annotations
             .entry("nerdctl/network-namespace".to_string())
             .or_insert(network_namespace);
+    }
+
+    if is_crio {
+        if let Some(labels) = resource.get_labels() {
+            for (k, v) in labels {
+                annotations.entry(k.clone()).or_insert(v.clone());
+            }
+        }
     }
 
     annotations

@@ -659,13 +659,21 @@ impl RuntimeHandlerManager {
         }
 
         // A nerdctl network namespace to let nerdctl know which namespace to use when calling the
-        // selected CNI plugin.
-        if let Some(netns_path) = &netns {
-            if spec.annotations_mut().is_none() {
-                spec.set_annotations(Some(HashMap::new()));
-            }
-            if let Some(annotations) = spec.annotations_mut().as_mut() {
-                annotations.insert("nerdctl/network-namespace".to_string(), netns_path.clone());
+        // selected CNI plugin.  CRI-O does not use nerdctl, so skip this annotation to avoid
+        // injecting an unexpected key that the generated policy does not cover.
+        let is_crio = spec
+            .annotations()
+            .as_ref()
+            .and_then(|a| a.get(kata_types::annotations::crio::CONTAINER_TYPE_LABEL_KEY))
+            .is_some();
+        if !is_crio {
+            if let Some(netns_path) = &netns {
+                if spec.annotations_mut().is_none() {
+                    spec.set_annotations(Some(HashMap::new()));
+                }
+                if let Some(annotations) = spec.annotations_mut().as_mut() {
+                    annotations.insert("nerdctl/network-namespace".to_string(), netns_path.clone());
+                }
             }
         }
 

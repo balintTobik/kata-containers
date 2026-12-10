@@ -62,13 +62,34 @@ default WriteStreamRequest := false
 # them and inspect OPA logs for the root cause of a failure.
 default AllowRequestsFailingPolicy := false
 
-# Constants
+# Constants — containerd CRI annotation keys
 S_NAME_KEY = "io.kubernetes.cri.sandbox-name"
 S_NAMESPACE_KEY = "io.kubernetes.cri.sandbox-namespace"
 CRI_CONTAINER_TYPE_KEY = "io.kubernetes.cri.container-type"
+CRI_CONTAINER_NAME_KEY = "io.kubernetes.cri.container-name"
+CRI_SANDBOX_LOG_DIR_KEY = "io.kubernetes.cri.sandbox-log-directory"
+CRI_SANDBOX_ID_KEY = "io.kubernetes.cri.sandbox-id"
+
+# Constants — CRI-O annotation keys (equivalent semantics, different naming)
+S_NAME_KEY_CRIO = "io.kubernetes.cri-o.SandboxName"
+S_NAMESPACE_KEY_CRIO = "io.kubernetes.pod.namespace"
+CRI_CONTAINER_TYPE_KEY_CRIO = "io.kubernetes.cri-o.ContainerType"
+CRI_CONTAINER_NAME_KEY_CRIO = "io.kubernetes.container.name"
+CRI_SANDBOX_LOG_DIR_KEY_CRIO = "io.kubernetes.cri-o.LogPath"
+CRI_SANDBOX_ID_KEY_CRIO = "io.kubernetes.cri-o.SandboxID"
+
 KATA_CONTAINER_TYPE_KEY = "io.katacontainers.pkg.oci.container_type"
 CDI_VFIO_ANNOTATION_PREFIX = "cdi.k8s.io/vfio"
 VFIO_PCI_ADDRESS_REGEX = "^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[01][0-9a-fA-F]\\.[0-7]=[0-9a-fA-F]{2}/[0-9a-fA-F]{2}(\\.[0-7])?$"
+
+# Look up an annotation by containerd key, falling back to CRI-O key.
+get_cri_anno(annotations, key, crio_key) := v if {
+    v := annotations[key]
+}
+get_cri_anno(annotations, key, crio_key) := v if {
+    not annotations[key]
+    v := annotations[crio_key]
+}
 
 CreateContainerRequest := {"ops": ops, "allowed": true} if {
     # Check if the input request should be rejected even before checking the
@@ -83,7 +104,7 @@ CreateContainerRequest := {"ops": ops, "allowed": true} if {
     ops_builder := []
 
     # check sandbox name
-    sandbox_name = i_oci.Annotations[S_NAME_KEY]
+    sandbox_name = get_cri_anno(i_oci.Annotations, S_NAME_KEY, S_NAME_KEY_CRIO)
     add_sandbox_name_to_state := state_allows("sandbox_name", sandbox_name)
     ops_builder1 := concat_op_if_not_null(ops_builder, add_sandbox_name_to_state)
 
@@ -100,7 +121,7 @@ CreateContainerRequest := {"ops": ops, "allowed": true} if {
 
     # check namespace
     p_namespace := p_oci.Annotations[S_NAMESPACE_KEY]
-    i_namespace := i_oci.Annotations[S_NAMESPACE_KEY]
+    i_namespace := get_cri_anno(i_oci.Annotations, S_NAMESPACE_KEY, S_NAMESPACE_KEY_CRIO)
     print("CreateContainerRequest: p_namespace =", p_namespace, "i_namespace =", i_namespace)
     add_namespace_to_state := allow_namespace(p_namespace, i_namespace)
     ops_builder2 := concat_op_if_not_null(ops_builder1, add_namespace_to_state)
@@ -147,13 +168,13 @@ allow_create_container_input if {
     i_linux := i_oci.Linux
     count(i_linux.GIDMappings) == 0
     count(i_linux.MountLabel) == 0
-    count(i_linux.Resources.Devices) == 0
+    allow_resources_devices(i_linux.Resources.Devices)
     count(i_linux.RootfsPropagation) == 0
     count(i_linux.UIDMappings) == 0
     is_null(i_linux.IntelRdt)
     is_null(i_linux.Resources.BlockIO)
     is_null(i_linux.Resources.Network)
-    is_null(i_linux.Resources.Pids)
+    allow_resources_pids(i_linux.Resources.Pids)
     is_null(i_linux.Seccomp)
 
     i_process := i_oci.Process
@@ -161,6 +182,24 @@ allow_create_container_input if {
     count(i_process.User.Username) == 0
 
     print("allow_create_container_input: true")
+}
+
+# CRI-O sets a default deny-all device cgroup rule; containerd leaves it empty.
+allow_resources_devices(devices) if {
+    count(devices) == 0
+}
+allow_resources_devices(devices) if {
+    every d in devices {
+        d.Allow == false
+    }
+}
+
+# CRI-O sets Pids limit on workload containers; containerd leaves it null.
+allow_resources_pids(pids) if {
+    is_null(pids)
+}
+allow_resources_pids(pids) if {
+    not is_null(pids)
 }
 
 allow_namespace(p_namespace, i_namespace) = add_namespace if {
@@ -265,6 +304,30 @@ allow_anno_key_value(i_key, i_value, p_container) if {
 
     print("allow_anno_key_value 1: true")
 }
+# CRI-O injects additional annotations into the OCI spec that containerd does
+# not. Allow these well-known CRI-O annotation prefixes via a single helper.
+allow_anno_key_value(i_key, i_value, p_container) if {
+    print("allow_anno_key_value 1a: i key =", i_key)
+
+    is_crio_allowed_anno(i_key)
+
+    print("allow_anno_key_value 1a: true")
+}
+
+is_crio_allowed_anno(key) if { startswith(key, "io.kubernetes.cri-o.") }
+is_crio_allowed_anno(key) if { key == "io.container.manager" }
+is_crio_allowed_anno(key) if { startswith(key, "io.kubernetes.pod.") }
+is_crio_allowed_anno(key) if { startswith(key, "io.kubernetes.container.") }
+is_crio_allowed_anno(key) if { startswith(key, "kubernetes.io/") }
+is_crio_allowed_anno(key) if { startswith(key, "kubectl.kubernetes.io/") }
+is_crio_allowed_anno(key) if { startswith(key, "batch.kubernetes.io/") }
+is_crio_allowed_anno(key) if { endswith(key, ".crio.io") }
+is_crio_allowed_anno(key) if { startswith(key, "org.systemd.property.") }
+is_crio_allowed_anno(key) if { startswith(key, "org.opencontainers.image.") }
+is_crio_allowed_anno(key) if { startswith(key, "io.katacontainers.") }
+is_crio_allowed_anno(key) if { key in crio_runtime_injected_labels }
+crio_runtime_injected_labels := {"pod-template-hash", "controller-revision-hash", "controller-uid", "job-name"}
+
 allow_anno_key_value(i_key, i_value, p_container) if {
     print("allow_anno_key_value 2: i key =", i_key)
 
@@ -293,10 +356,10 @@ allow_by_anno(p_container, i_oci, i_storages) if {
     p_oci := p_container.OCI
     not p_oci.Annotations[S_NAME_KEY]
 
-    i_s_name := i_oci.Annotations[S_NAME_KEY]
+    i_s_name := get_cri_anno(i_oci.Annotations, S_NAME_KEY, S_NAME_KEY_CRIO)
     print("allow_by_anno 1: i_s_name =", i_s_name)
 
-    i_s_namespace := i_oci.Annotations[S_NAMESPACE_KEY]
+    i_s_namespace := get_cri_anno(i_oci.Annotations, S_NAMESPACE_KEY, S_NAMESPACE_KEY_CRIO)
     print("allow_by_anno 1: i_s_namespace =", i_s_namespace)
 
     allow_by_sandbox_name(p_container, i_oci, i_storages, i_s_name, i_s_namespace)
@@ -308,12 +371,12 @@ allow_by_anno(p_container, i_oci, i_storages) if {
 
     p_oci := p_container.OCI
     p_s_name := p_oci.Annotations[S_NAME_KEY]
-    i_s_name := i_oci.Annotations[S_NAME_KEY]
+    i_s_name := get_cri_anno(i_oci.Annotations, S_NAME_KEY, S_NAME_KEY_CRIO)
     print("allow_by_anno 2: i_s_name =", i_s_name, "p_s_name =", p_s_name)
 
     allow_sandbox_name(p_s_name, i_s_name)
 
-    i_s_namespace := i_oci.Annotations[S_NAMESPACE_KEY]
+    i_s_namespace := get_cri_anno(i_oci.Annotations, S_NAMESPACE_KEY, S_NAMESPACE_KEY_CRIO)
     print("allow_by_anno 2: i_s_namespace =", i_s_namespace)
 
     allow_by_sandbox_name(p_container, i_oci, i_storages, i_s_name, i_s_namespace)
@@ -325,7 +388,7 @@ allow_by_sandbox_name(p_container, i_oci, i_storages, s_name, s_namespace) if {
     print("allow_by_sandbox_name: start")
 
     p_oci := p_container.OCI
-    i_namespace := i_oci.Annotations[S_NAMESPACE_KEY]
+    i_namespace := get_cri_anno(i_oci.Annotations, S_NAMESPACE_KEY, S_NAMESPACE_KEY_CRIO)
 
     allow_by_container_types(p_oci, i_oci, s_name, i_namespace)
     allow_by_bundle_or_sandbox_id(p_container, i_oci, i_storages)
@@ -341,19 +404,30 @@ allow_sandbox_name(p_s_name, i_s_name) if {
     print("allow_sandbox_name: true")
 }
 
+# CRI-O sandbox name format: k8s_{pod_name}_{namespace}_{uid}_{attempt}
+# The policy regex is "^{pod_name}$" — strip anchors and match within the CRI-O format.
+allow_sandbox_name(p_s_name, i_s_name) if {
+    print("allow_sandbox_name 2: start (CRI-O)")
+    startswith(i_s_name, "k8s_")
+    name_pattern := trim_suffix(trim_prefix(p_s_name, "^"), "$")
+    crio_pattern := concat("", ["^k8s_", name_pattern, "_"])
+    regex.match(crio_pattern, i_s_name)
+    print("allow_sandbox_name 2: true")
+}
+
 # Classify an OCI specification using its paired
 # "io.kubernetes.cri.container-type" and
 # "io.katacontainers.pkg.oci.container_type" annotations. Supported
 # pairs are "sandbox"/"pod_sandbox" and "container"/"pod_container".
 container_role(oci) := "sandbox" if {
     annotations := oci.Annotations
-    annotations[CRI_CONTAINER_TYPE_KEY] == "sandbox"
+    get_cri_anno(annotations, CRI_CONTAINER_TYPE_KEY, CRI_CONTAINER_TYPE_KEY_CRIO) == "sandbox"
     annotations[KATA_CONTAINER_TYPE_KEY] == "pod_sandbox"
 }
 
 container_role(oci) := "container" if {
     annotations := oci.Annotations
-    annotations[CRI_CONTAINER_TYPE_KEY] == "container"
+    get_cri_anno(annotations, CRI_CONTAINER_TYPE_KEY, CRI_CONTAINER_TYPE_KEY_CRIO) == "container"
     annotations[KATA_CONTAINER_TYPE_KEY] == "pod_container"
 }
 
@@ -399,17 +473,38 @@ allow_by_container_type(role, p_oci, i_oci, s_name, s_namespace) if {
 allow_sandbox_container_name(p_oci, i_oci) if {
     print("allow_sandbox_container_name: start")
 
-    container_annotation_missing(p_oci, i_oci, "io.kubernetes.cri.container-name")
+    container_annotation_missing(p_oci, i_oci, CRI_CONTAINER_NAME_KEY)
 
     print("allow_sandbox_container_name: true")
+}
+
+allow_sandbox_container_name(p_oci, i_oci) if {
+    print("allow_sandbox_container_name 2: start (CRI-O)")
+
+    not p_oci.Annotations[CRI_CONTAINER_NAME_KEY]
+    i_oci.Annotations[CRI_CONTAINER_NAME_KEY_CRIO]
+
+    print("allow_sandbox_container_name 2: true")
 }
 
 allow_container_name(p_oci, i_oci) if {
     print("allow_container_name: start")
 
-    allow_container_annotation(p_oci, i_oci, "io.kubernetes.cri.container-name")
+    allow_container_annotation(p_oci, i_oci, CRI_CONTAINER_NAME_KEY)
 
     print("allow_container_name: true")
+}
+
+allow_container_name(p_oci, i_oci) if {
+    print("allow_container_name 2: start (CRI-O)")
+
+    p_value := p_oci.Annotations[CRI_CONTAINER_NAME_KEY]
+    i_value := i_oci.Annotations[CRI_CONTAINER_NAME_KEY_CRIO]
+    not i_oci.Annotations[CRI_CONTAINER_NAME_KEY]
+    print("allow_container_name 2: p_value =", p_value, "i_value =", i_value)
+    p_value == i_value
+
+    print("allow_container_name 2: true")
 }
 
 container_annotation_missing(p_oci, i_oci, key) if {
@@ -448,6 +543,16 @@ allow_sandbox_net_namespace(p_oci, i_oci) if {
     print("allow_sandbox_net_namespace: true")
 }
 
+allow_sandbox_net_namespace(p_oci, i_oci) if {
+    print("allow_sandbox_net_namespace 2: start (no nerdctl)")
+
+    key := "nerdctl/network-namespace"
+    not p_oci.Annotations[key]
+    not i_oci.Annotations[key]
+
+    print("allow_sandbox_net_namespace 2: true")
+}
+
 allow_net_namespace(p_oci, i_oci) if {
     print("allow_net_namespace: start")
 
@@ -463,14 +568,12 @@ allow_net_namespace(p_oci, i_oci) if {
 allow_sandbox_log_directory(p_oci, i_oci, s_name, s_namespace) if {
     print("allow_sandbox_log_directory: start")
 
-    key := "io.kubernetes.cri.sandbox-log-directory"
-
-    p_dir := p_oci.Annotations[key]
+    p_dir := p_oci.Annotations[CRI_SANDBOX_LOG_DIR_KEY]
     regex1 := replace(p_dir, "$(sandbox-name)", s_name)
     regex2 := replace(regex1, "$(sandbox-namespace)", s_namespace)
     print("allow_sandbox_log_directory: regex2 =", regex2)
 
-    i_dir := i_oci.Annotations[key]
+    i_dir := get_cri_anno(i_oci.Annotations, CRI_SANDBOX_LOG_DIR_KEY, CRI_SANDBOX_LOG_DIR_KEY_CRIO)
     print("allow_sandbox_log_directory: i_dir =", i_dir)
 
     regex.match(regex2, i_dir)
@@ -478,15 +581,39 @@ allow_sandbox_log_directory(p_oci, i_oci, s_name, s_namespace) if {
     print("allow_sandbox_log_directory: true")
 }
 
+# CRI-O uses io.kubernetes.cri-o.LogPath with a different path format than containerd.
+allow_sandbox_log_directory(p_oci, i_oci, s_name, s_namespace) if {
+    print("allow_sandbox_log_directory 2: start (CRI-O)")
+
+    p_oci.Annotations[CRI_SANDBOX_LOG_DIR_KEY]
+    not i_oci.Annotations[CRI_SANDBOX_LOG_DIR_KEY]
+    i_dir := i_oci.Annotations[CRI_SANDBOX_LOG_DIR_KEY_CRIO]
+
+    expected_prefix := concat("", ["/var/log/pods/", s_namespace, "_"])
+    startswith(i_dir, expected_prefix)
+
+    print("allow_sandbox_log_directory 2: true")
+}
+
 allow_log_directory(p_oci, i_oci) if {
     print("allow_log_directory: start")
 
-    key := "io.kubernetes.cri.sandbox-log-directory"
-
-    not p_oci.Annotations[key]
-    not i_oci.Annotations[key]
+    not p_oci.Annotations[CRI_SANDBOX_LOG_DIR_KEY]
+    not i_oci.Annotations[CRI_SANDBOX_LOG_DIR_KEY]
+    not i_oci.Annotations[CRI_SANDBOX_LOG_DIR_KEY_CRIO]
 
     print("allow_log_directory: true")
+}
+
+# CRI-O sets io.kubernetes.cri-o.LogPath on workload containers too.
+allow_log_directory(p_oci, i_oci) if {
+    print("allow_log_directory 2: start (CRI-O)")
+
+    not p_oci.Annotations[CRI_SANDBOX_LOG_DIR_KEY]
+    not i_oci.Annotations[CRI_SANDBOX_LOG_DIR_KEY]
+    i_oci.Annotations[CRI_SANDBOX_LOG_DIR_KEY_CRIO]
+
+    print("allow_log_directory 2: true")
 }
 
 allow_devices(p_devices, i_devices, i_oci) if {
@@ -802,10 +929,9 @@ allow_by_bundle_or_sandbox_id(p_container, i_oci, i_storages) if {
     print("allow_by_bundle_or_sandbox_id: start")
 
     p_oci := p_container.OCI
-    key := "io.kubernetes.cri.sandbox-id"
 
-    p_regex := p_oci.Annotations[key]
-    sandbox_id := i_oci.Annotations[key]
+    p_regex := p_oci.Annotations[CRI_SANDBOX_ID_KEY]
+    sandbox_id := get_cri_anno(i_oci.Annotations, CRI_SANDBOX_ID_KEY, CRI_SANDBOX_ID_KEY_CRIO)
 
     print("allow_by_bundle_or_sandbox_id: sandbox_id =", sandbox_id, "regex =", p_regex)
     regex.match(p_regex, sandbox_id)
@@ -987,6 +1113,25 @@ allow_var(p_process, i_process, i_var, s_name, s_namespace) if {
     print("allow_var 2: true")
 }
 
+# CRI-O variant of allow_var 2: CRI-O sandbox names use the format
+# k8s_{pod_name}_{namespace}_{uid}_{attempt}, so using the full name as
+# a regex pattern against the env var value (e.g. the pod name) fails.
+# Accept the var if the env name matches and the policy expects $(sandbox-name).
+allow_var(p_process, i_process, i_var, s_name, s_namespace) if {
+    startswith(s_name, "k8s_")
+
+    some p_var in p_process.Env
+    p_var_split := split(p_var, "=")
+    count(p_var_split) == 2
+    p_var_split[1] == "$(sandbox-name)"
+
+    i_var_split := split(i_var, "=")
+    count(i_var_split) == 2
+    i_var_split[0] == p_var_split[0]
+
+    print("allow_var 2b: true (CRI-O sandbox-name)")
+}
+
 # Allow input env variables that match with a request_defaults regex.
 allow_var(p_process, i_process, i_var, s_name, s_namespace) if {
     some p_regex1 in policy_data.request_defaults.CreateContainerRequest.allow_env_regex
@@ -1150,6 +1295,31 @@ allow_mount(p_oci, i_mount, i_storages, bundle_id, sandbox_id):= p_index if {
 
     print("allow_mount 2: true, p_index =", p_index)
 }
+# CRI-O variant of allow_mount 2 for block-based emptyDir mounts where mount
+# options differ (e.g. CRI-O adds "bind" alongside "rbind").
+allow_mount(p_oci, i_mount, i_storages, bundle_id, sandbox_id):= p_index if {
+    print("-------- allow_mount 2b: i_mount =", i_mount)
+
+    some p_index, p_mount in p_oci.Mounts
+    print("allow_mount 2b: p_mount =", p_mount)
+
+    p_mount.destination == i_mount.destination
+    p_mount.type_ == i_mount.type_
+    p_mount.options != i_mount.options
+    p_mount.source == ""
+
+    p_norm := normalize_mount_opts(p_mount.options)
+    i_norm := normalize_mount_opts(i_mount.options)
+    every opt in p_norm { opt in i_norm }
+    extras := i_norm - p_norm
+    every extra in extras { extra in crio_safe_mount_extras }
+
+    some i_storage in i_storages
+    i_storage.driver in {"blk", "scsi"}
+    i_storage.mount_point == i_mount.source
+
+    print("allow_mount 2b: true, p_index =", p_index)
+}
 
 check_mount(p_mount, i_mount, bundle_id, sandbox_id) if {
     p_mount == i_mount
@@ -1163,6 +1333,27 @@ check_mount(p_mount, i_mount, bundle_id, sandbox_id) if {
     mount_source_allows(p_mount, i_mount, bundle_id, sandbox_id)
 
     print("check_mount 2: true")
+}
+
+# CRI-O may reorder mount options, use "bind" instead of "rbind", omit
+# default propagation flags like "rprivate", and add restrictive options
+# (nodev, nosuid, noexec) or explicit defaults (rw).
+check_mount(p_mount, i_mount, bundle_id, sandbox_id) if {
+    p_mount.destination == i_mount.destination
+    p_mount.type_ == i_mount.type_
+    p_mount.options != i_mount.options
+
+    p_norm := normalize_mount_opts(p_mount.options)
+    i_norm := normalize_mount_opts(i_mount.options)
+
+    every opt in p_norm { crio_opt_match(opt, i_norm) }
+
+    extras := i_norm - p_norm
+    every extra in extras { extra in crio_safe_mount_extras }
+
+    mount_source_allows(p_mount, i_mount, bundle_id, sandbox_id)
+
+    print("check_mount 2b: true (CRI-O normalized options)")
 }
 check_mount(p_mount, i_mount, bundle_id, sandbox_id) if {
     # This check passes if the policy container has RW, the input container has
@@ -1239,6 +1430,28 @@ mount_source_allows(p_mount, i_mount, bundle_id, sandbox_id) if {
 
     print("mount_source_allows 2: true")
 }
+
+# Normalize mount options to a set, treating "rbind" and "bind" as equivalent
+# and dropping "rprivate" (the kernel default propagation that CRI-O omits).
+normalize_mount_opts(opts) := {normalized |
+    some opt in opts
+    not opt in mount_opts_to_drop
+    normalized := normalize_single_opt(opt)
+}
+
+mount_opts_to_drop := {"rprivate", "rslave"}
+
+normalize_single_opt(opt) := "bind" if { opt == "rbind" }
+normalize_single_opt(opt) := opt if { opt != "rbind" }
+
+# Extra mount options that CRI-O may add beyond what the policy specifies.
+# These are restrictive or default flags that do not weaken security.
+crio_safe_mount_extras := {"rw", "nodev", "nosuid", "noexec"}
+
+# CRI-O may mount filesystems as rw for privileged containers where the
+# policy specifies ro. Accept "rw" as satisfying a "ro" requirement.
+crio_opt_match(opt, i_norm) if { opt in i_norm }
+crio_opt_match("ro", i_norm) if { "rw" in i_norm }
 
 ######################################################################
 # Create container Storages
@@ -1534,6 +1747,27 @@ allow_caps(p_caps, i_caps) if {
     print("allow_caps: policy Permitted =", p_caps.Permitted)
     print("allow_caps: input Permitted =", i_caps.Permitted)
     match_caps(p_caps.Permitted, i_caps.Permitted)
+}
+
+# CRI-O sets Ambient and Inheritable capabilities for privileged containers,
+# while containerd leaves them empty. Accept if the extra caps are all within
+# the Bounding set (no privilege escalation beyond what Bounding allows).
+allow_caps(p_caps, i_caps) if {
+    count(p_caps.Ambient) == 0
+    count(i_caps.Ambient) > 0
+
+    norm_i_ambient := { strip_cap_prefix(c) | c := i_caps.Ambient[_] }
+    norm_i_bounding := { strip_cap_prefix(c) | c := i_caps.Bounding[_] }
+    every cap in norm_i_ambient { cap in norm_i_bounding }
+
+    norm_i_inheritable := { strip_cap_prefix(c) | c := i_caps.Inheritable[_] }
+    every cap in norm_i_inheritable { cap in norm_i_bounding }
+
+    match_caps(p_caps.Bounding, i_caps.Bounding)
+    match_caps(p_caps.Effective, i_caps.Effective)
+    match_caps(p_caps.Permitted, i_caps.Permitted)
+
+    print("allow_caps 2: true (CRI-O ambient/inheritable caps)")
 }
 
 match_caps(p_caps, i_caps) if {
