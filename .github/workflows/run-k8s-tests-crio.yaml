@@ -26,24 +26,41 @@ on:
         required: false
         type: string
         default: ""
+      # Optional knobs below are only used by the workflow_dispatch entry
+      # point; workflow_call keeps the current behaviour when they are unset.
+      test-host-type:
+        required: false
+        type: string
+        default: baremetal-no-attestation
+      test-union:
+        required: false
+        type: string
+        default: ""
+      hang-watch-seconds:
+        required: false
+        type: string
+        default: "600"
+      kata-tools-version:
+        required: false
+        type: string
+        default: 4.0.0
 # TODO: Remove workflow_dispatch before contributing upstream.
   workflow_dispatch:
     inputs:
-      tarball-suffix:
-        required: false
-        type: string
       registry:
-        required: true
+        required: false
         type: string
         default: ghcr.io
       repo:
-        required: true
+        required: false
         type: string
         default: kata-containers/kata-deploy-ci
+      # Empty tag: use the latest upstream nightly kata-deploy image, i.e.
+      # the exact artifacts the failing nightly tested.
       tag:
-        required: true
+        required: false
         type: string
-        default: 11131-c8d7334fc18aadb7e198b912342eeeed871b9e8c-amd64
+        default: ""
       pr-number:
         required: false
         type: string
@@ -51,10 +68,33 @@ on:
       commit-hash:
         required: false
         type: string
+        default: ""
       target-branch:
         required: false
         type: string
         default: main
+      # Empty: the full K8S_TEST_HOST_TYPE union; otherwise a space-separated
+      # list of bats files, e.g. "k8s-attach-handlers.bats" to loop the
+      # trigger test only.
+      test-host-type:
+        required: false
+        type: string
+        default: baremetal-no-attestation
+      test-union:
+        required: false
+        type: string
+        default: ""
+      # A pod stuck in ContainerCreating this long triggers evidence
+      # collection and a CRI-O goroutine dump (see crio_hang_watch.sh).
+      hang-watch-seconds:
+        required: false
+        type: string
+        default: "600"
+      # kata-tools release to install from (no tarball is built on dispatch).
+      kata-tools-version:
+        required: false
+        type: string
+        default: 4.0.0
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-crio
@@ -78,41 +118,58 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      actions: write # upload the CRI-O hang diagnostics artifact
     env:
-      DOCKER_REGISTRY: ${{ inputs.registry }}
-      DOCKER_REPO: balinttobik/kata-deploy-ci
-      DOCKER_TAG: ${{ inputs.tag }}
       GH_PR_NUMBER: ${{ inputs.pr-number }}
       KATA_HOST_OS: ubuntu
       KATA_HYPERVISOR: ${{ matrix.environment.vmm }}
       KUBERNETES: k0s
       CONTAINER_RUNTIME: crio
       KUBERNETES_EXTRA_PARAMS: '--cri-socket remote:unix:///var/run/crio/crio.sock --kubelet-extra-args --cgroup-driver="systemd"'
-      K8S_TEST_HOST_TYPE: baremetal-no-attestation
+      K8S_TEST_HOST_TYPE: ${{ inputs.test-host-type || 'baremetal-no-attestation' }}
+      K8S_TEST_UNION: ${{ inputs.test-union || '' }}
+      CRIO_HANG_WATCH_SECONDS: ${{ inputs.hang-watch-seconds || '600' }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.commit-hash }}
+          ref: ${{ inputs.commit-hash || github.ref }}
           allow-unsafe-pr-checkout: true
           fetch-depth: 0
           persist-credentials: false
 
       - name: Rebase atop of the latest target branch
+        if: github.event_name == 'workflow_call'
         run: |
           ./tests/git-helper.sh "rebase-atop-of-the-latest-target-branch"
         env:
           TARGET_BRANCH: ${{ inputs.target-branch }}
 
-      # - name: get-kata-tools-tarball
-      #   uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
-      #   with:
-      #     name: kata-tools-static-tarball-amd64${{ inputs.tarball-suffix }}
-      #     path: kata-tools-artifacts
-      - name: get-kata-tools-tarball (workflow_dispatch)
+      - name: Resolve kata-deploy image
+        run: |
+          if [[ -n "${{ inputs.tag || '' }}" ]]; then
+            registry="${{ inputs.registry }}"
+            repo="${{ inputs.repo }}"
+            tag="${{ inputs.tag }}"
+          else
+            # No tag given (workflow_dispatch default): use the latest
+            # upstream nightly image, i.e. the exact artifacts the failing
+            # nightly tested.
+            registry="ghcr.io"
+            repo="kata-containers/kata-deploy-ci"
+            nightly_sha=$(gh api "repos/kata-containers/kata-containers/actions/workflows/ci-nightly.yaml/runs?per_page=1" \
+              --jq '.workflow_runs[0].head_sha')
+            tag="${nightly_sha}-nightly-amd64"
+          fi
+          echo "DOCKER_REGISTRY=${registry}" >> "$GITHUB_ENV"
+          echo "DOCKER_REPO=${repo}" >> "$GITHUB_ENV"
+          echo "DOCKER_TAG=${tag}" >> "$GITHUB_ENV"
+          echo "kata-deploy image: ${registry}/${repo}:${tag}"
+
+      - name: get-kata-tools-tarball (release)
         run: |
           mkdir -p kata-tools-artifacts
-          gh release download 4.0.0 \
+          gh release download "${{ inputs.kata-tools-version || '4.0.0' }}" \
             --repo kata-containers/kata-containers \
             --pattern 'kata-tools-static-*-amd64.tar.zst' \
             --dir kata-tools-artifacts
@@ -155,11 +212,45 @@ jobs:
 
       - name: Run tests
         timeout-minutes: 60
-        run: bash tests/integration/kubernetes/gha-run.sh run-tests
+        run: |
+          # Background hang watcher: when a pod wedges in ContainerCreating
+          # it collects evidence (including a CRI-O goroutine dump) and
+          # unblocks the hung run, so a hang fails fast with diagnostics
+          # instead of eating the whole step timeout.
+          nohup bash tests/integration/kubernetes/crio_hang_watch.sh \
+            >> /tmp/crio-hang-watch.log 2>&1 &
+          set +e
+          bash tests/integration/kubernetes/gha-run.sh run-tests
+          status=$?
+          set -e
+          pkill -f crio_hang_watch.sh 2>/dev/null || true
+          exit "${status}"
 
       - name: Report tests
         if: always()
         run: bash tests/integration/kubernetes/gha-run.sh report-tests
+
+      - name: Collect CRI-O hang diagnostics
+        if: always()
+        run: |
+          echo "=== crio-hang-watch log ==="
+          cat /tmp/crio-hang-watch.log 2>/dev/null || true
+          for d in /tmp/crio-hang/hang-*/; do
+            [[ -d "${d}" ]] || continue
+            echo ""
+            echo "=== ${d} ==="
+            cat "${d}"/*.txt 2>/dev/null || true
+          done
+
+      - name: Upload CRI-O hang diagnostics
+        if: failure()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: crio-hang-diagnostics-${{ matrix.environment.vmm }}
+          path: |
+            /tmp/crio-hang/
+            /tmp/crio-hang-watch.log
+          if-no-files-found: ignore
 
       - name: Delete kata-deploy
         if: always()
@@ -168,6 +259,10 @@ jobs:
 
   run-k8s-tests-crio-coco:
     name: run-k8s-tests-crio-coco
+    # Only reachable through ci.yaml; a manual dispatch runs the plain
+    # CRI-O job only (the CoCo job needs the build artifacts a standalone
+    # dispatch does not produce).
+    if: github.event_name == 'workflow_call'
     strategy:
       fail-fast: false
       matrix:

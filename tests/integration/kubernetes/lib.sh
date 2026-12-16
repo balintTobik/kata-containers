@@ -15,7 +15,11 @@ sleep_time=3
 #
 k8s_delete_all_pods_if_any_exists() {
 	[[ -z "$(kubectl get --no-headers pods)" ]] || \
-		kubectl delete --all pods
+		# Bound the wait: a pod whose container creation is wedged inside
+		# the runtime must not hang the whole teardown (the runner's
+		# unbounded delete is what turned a single stuck pod into a
+		# 60-minute step timeout with zero diagnostics).
+		kubectl delete --all pods --timeout=60s
 }
 
 # Wait until the pod is not 'Ready'. Fail if it hits the timeout.

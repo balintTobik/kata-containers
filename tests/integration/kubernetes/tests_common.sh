@@ -1116,5 +1116,18 @@ print_node_journal_since_test_start() {
 	if [[ -n "${node_start_time:-}" && -z "${BATS_TEST_COMPLETED:-}" ]]; then
 		echo "DEBUG: system logs of node '${node}' since test start time (${node_start_time})"
 		exec_host "${node}" journalctl -t "kata" --since '"'"${node_start_time}"'"' -o cat || true
+
+		# The CRI-O test jobs wedge inside the container runtime: kubelet's
+		# CreateContainer never reaches the kata shim, so the kata-only dump
+		# above cannot show where the create is stuck. Also collect the
+		# runtime- and kubelet-side logs when those services exist.
+		if [[ "${CONTAINER_RUNTIME:-}" == "crio" ]]; then
+			echo "DEBUG: CRI-O logs of node '${node}' since test start time (${node_start_time})"
+			exec_host "${node}" journalctl -u crio --since '"'"${node_start_time}"'"' -o cat || true
+		fi
+		if [[ "${KUBERNETES:-}" == "k0s" ]]; then
+			echo "DEBUG: k0s (kubelet) logs of node '${node}' since test start time (${node_start_time})"
+			exec_host "${node}" journalctl -u k0scontroller --since '"'"${node_start_time}"'"' -o cat || true
+		fi
 	fi
 }

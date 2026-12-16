@@ -46,7 +46,9 @@ teardown(){
 	kubectl describe "pod/$pod_name"
 
 	rm -f "${yaml_file}"
-	kubectl delete pod "$pod_name"
+	# Bound the wait: a wedged container create must not hang the teardown
+	# for the remaining step budget (see k8s_delete_all_pods_if_any_exists).
+	kubectl delete pod "$pod_name" --timeout=60s
 
 	delete_tmp_policy_settings_dir "${policy_settings_dir}"
 	teardown_common "${node}" "${node_start_time:-}"
